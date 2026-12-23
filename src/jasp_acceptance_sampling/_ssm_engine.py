@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextvars
 import math
+import threading
 from typing import Any, Sequence
 
 import numpy as np
@@ -729,6 +731,146 @@ def _nuts_step(
     return q_cur, lp_cur, g_cur, accept_stat, depth, divergent, h0
 
 
+def _try_sample_ssm_rust(
+    y_arr: np.ndarray,
+    n_arr: np.ndarray,
+    s_arr: np.ndarray,
+    prior_a: float,
+    prior_b: float,
+    prior_sigma_sd: float,
+    *,
+    X_arr: np.ndarray | None,
+    prior_beta_scale: float,
+    warmup: int,
+    samples: int,
+    chains: int,
+    thin: int,
+    seed: int,
+    adapt_delta: float,
+    max_treedepth: int,
+) -> dict[str, Any] | None:
+    """Fast parallel Rust `nuts-rs` backend via `jaspbayes_rs.sample_ssm_acceptance`."""
+    try:
+        import jaspbayes_rs as jb  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    sample_fn = getattr(jb, "sample_ssm_acceptance", None)
+    if sample_fn is None:
+        return None
+
+    T = int(y_arr.size)
+    K = 0 if X_arr is None else int(X_arr.shape[1])
+    x_flat = X_arr.ravel().tolist() if (X_arr is not None and K > 0) else None
+    eff_seed = int(seed) & 0xFFFFFFFFFFFFFFFF
+
+    py_ctx = contextvars.copy_context()
+    cb_lock = threading.Lock()
+
+    with jasp.progress("Sampling NUTS chains…", total=100.0, min_interval_s=0.15) as pbar:
+        def _on_rust_progress(done: int, total: int, phase: str) -> bool:
+            def _update() -> bool:
+                jasp.check_cancelled()
+                frac = min(1.0, max(0.0, float(done) / float(max(total, 1))))
+                msg = f"{phase} ({done:,}/{total:,})" if done > 0 else phase
+                pbar.set(100.0 * frac, message=msg)
+                return True
+
+            with cb_lock:
+                return py_ctx.run(_update)
+
+        raw = sample_fn(
+            y_arr.tolist(),
+            n_arr.tolist(),
+            s_arr.tolist(),
+            prior_a=float(prior_a),
+            prior_b=float(prior_b),
+            prior_sigma_sd=float(prior_sigma_sd),
+            x_flat=x_flat,
+            k=K,
+            prior_beta_scale=float(prior_beta_scale),
+            warmup=int(warmup),
+            samples=int(samples),
+            chains=int(chains),
+            thin=int(thin),
+            seed=eff_seed,
+            adapt_delta=float(adapt_delta),
+            max_treedepth=int(max_treedepth),
+            progress_callback=_on_rust_progress,
+        )
+
+    n_retained = int(raw["draws_per_chain"])
+    ch_list = raw["chain_outputs"]
+    m = max(0, T - 1)
+
+    mu1_draws = np.empty((n_retained, chains), dtype=np.float64)
+    sigma_draws = np.empty((n_retained, chains), dtype=np.float64)
+    z_raw_draws = np.empty((n_retained, chains, m), dtype=np.float64)
+    beta_draws = np.empty((n_retained, chains, K), dtype=np.float64)
+    theta_draws = np.empty((n_retained, chains, T), dtype=np.float64)
+    y_pred_draws = np.empty((n_retained, chains), dtype=np.int64)
+    jump_resp_draws = np.empty((n_retained, chains, m), dtype=np.float64)
+    sampler_params: list[dict[str, np.ndarray]] = []
+
+    for c_idx, cd in enumerate(ch_list):
+        mu1_draws[:, c_idx] = np.asarray(cd["mu1"], dtype=np.float64)
+        sigma_draws[:, c_idx] = np.asarray(cd["sigma_eta"], dtype=np.float64)
+        if m > 0:
+            z_raw_draws[:, c_idx, :] = np.asarray(cd["z_raw"], dtype=np.float64).reshape(n_retained, m)
+            jump_resp_draws[:, c_idx, :] = np.asarray(
+                cd["jump_responsibility"], dtype=np.float64
+            ).reshape(n_retained, m)
+        if K > 0:
+            beta_draws[:, c_idx, :] = np.asarray(cd["beta_predictor"], dtype=np.float64).reshape(
+                n_retained, K
+            )
+        theta_draws[:, c_idx, :] = np.asarray(cd["theta"], dtype=np.float64).reshape(n_retained, T)
+        y_pred_draws[:, c_idx] = np.asarray(cd["y_pred"], dtype=np.int64)
+        sampler_params.append(
+            {
+                "divergent__": np.asarray(cd["divergent__"], dtype=np.float64),
+                "treedepth__": np.asarray(cd["treedepth__"], dtype=np.float64),
+                "energy__": np.asarray(cd["energy__"], dtype=np.float64),
+                "accept_stat__": np.asarray(cd["accept_stat__"], dtype=np.float64),
+            }
+        )
+
+    sampled_params: dict[str, np.ndarray] = {
+        "mu1": mu1_draws,
+        "sigma_eta": sigma_draws,
+    }
+    for j in range(m):
+        sampled_params[f"z_raw[{j + 1}]"] = z_raw_draws[:, :, j]
+    for k_idx in range(K):
+        sampled_params[f"beta_predictor[{k_idx + 1}]"] = beta_draws[:, :, k_idx]
+
+    all_summary_params: dict[str, np.ndarray] = {}
+    for t_idx in range(T):
+        all_summary_params[f"theta[{t_idx + 1}]"] = theta_draws[:, :, t_idx]
+    all_summary_params["sigma_eta"] = sigma_draws
+    all_summary_params["y_pred"] = y_pred_draws.astype(np.float64)
+    for k_idx in range(K):
+        all_summary_params[f"beta_predictor[{k_idx + 1}]"] = beta_draws[:, :, k_idx]
+
+    return {
+        "T": T,
+        "K": K,
+        "chains": chains,
+        "draws_per_chain": n_retained,
+        "thin": thin,
+        "max_treedepth": int(raw["max_treedepth"]),
+        "sampled_params": sampled_params,
+        "summary_params": all_summary_params,
+        "theta": theta_draws.reshape(n_retained * chains, T),
+        "sigma_eta": sigma_draws.reshape(n_retained * chains),
+        "beta_predictor": beta_draws.reshape(n_retained * chains, K)
+        if K > 0
+        else np.empty((n_retained * chains, 0)),
+        "y_pred": y_pred_draws.reshape(n_retained * chains),
+        "jump_responsibility": jump_resp_draws.reshape(n_retained * chains, m),
+        "sampler_params": sampler_params,
+    }
+
+
 def sample_ssm_nuts(
     y: np.ndarray,
     n: np.ndarray,
@@ -746,8 +888,13 @@ def sample_ssm_nuts(
     seed: int = 1,
     adapt_delta: float = 0.97,
     max_treedepth: int = 15,
+    _force_python: bool = False,
 ) -> dict[str, Any]:
-    """Run multi-chain adaptive NUTS for `simple.stan` (X=None) or `complex.stan` (X!=None)."""
+    """Run multi-chain adaptive NUTS for `simple.stan` (X=None) or `complex.stan` (X!=None).
+
+    Uses the parallel pure-Rust `jaspbayes_rs.sample_ssm_acceptance` (`nuts-rs` + Rayon)
+    kernel whenever available, falling back to the pure-Python NumPy/SciPy NUTS engine.
+    """
     y_arr = np.asarray(y, dtype=np.int64)
     n_arr = np.asarray(n, dtype=np.int64)
     s_arr = np.asarray(s, dtype=np.int64)
@@ -755,10 +902,35 @@ def sample_ssm_nuts(
     K = 0 if X is None else int(X.shape[1])
     X_arr = None if X is None else np.asarray(X, dtype=np.float64)
 
+    if not _force_python:
+        rust_res = _try_sample_ssm_rust(
+            y_arr,
+            n_arr,
+            s_arr,
+            prior_a,
+            prior_b,
+            prior_sigma_sd,
+            X_arr=X_arr,
+            prior_beta_scale=prior_beta_scale,
+            warmup=warmup,
+            samples=samples,
+            chains=chains,
+            thin=thin,
+            seed=seed,
+            adapt_delta=adapt_delta,
+            max_treedepth=max_treedepth,
+        )
+        if rust_res is not None:
+            return rust_res
+
     y_f = y_arr.astype(np.float64)
     n_f = n_arr.astype(np.float64)
+    eval_counter = [0]
 
     def logp_grad(u: np.ndarray) -> tuple[float, np.ndarray]:
+        eval_counter[0] += 1
+        if (eval_counter[0] & 31) == 0:
+            jasp.check_cancelled()
         return ssm_log_prob_and_grad(
             u, y_f, n_f, prior_a, prior_b, prior_sigma_sd, X=X_arr, prior_beta_scale=prior_beta_scale
         )
@@ -784,127 +956,129 @@ def sample_ssm_nuts(
     rem_last = int(s_arr[-1] - n_arr[-1])
     y_last = int(y_arr[-1])
 
-    for c_idx in range(chains):
-        rng = np.random.default_rng(child_seeds[c_idx])
-        q = inits[c_idx].copy()
-        logp, grad = logp_grad(q)
-        if not _ISFINITE(logp):
-            q = np.zeros(dim, dtype=np.float64)
-            q[1] = math.log(0.2)
+    total_py_iters = max(1, chains * (warmup + samples))
+    with jasp.progress("Sampling NUTS chains…", total=float(total_py_iters), min_interval_s=0.2) as pbar:
+        for c_idx in range(chains):
+            rng = np.random.default_rng(child_seeds[c_idx])
+            q = inits[c_idx].copy()
             logp, grad = logp_grad(q)
+            if not _ISFINITE(logp):
+                q = np.zeros(dim, dtype=np.float64)
+                q[1] = math.log(0.2)
+                logp, grad = logp_grad(q)
 
-        inv_mass = np.ones(dim, dtype=np.float64)
-        welford = _WelfordDiag(dim)
+            inv_mass = np.ones(dim, dtype=np.float64)
+            welford = _WelfordDiag(dim)
 
-        # Dual averaging state (Hoffman & Gelman 2014)
-        eps = _find_reasonable_epsilon(q, logp, grad, inv_mass, rng, logp_grad)
-        mu_da = math.log(10.0 * eps)
-        log_eps_bar = 0.0
-        h_bar = 0.0
-        gamma = 0.05
-        t0 = 10.0
-        kappa = 0.75
-        da_m = 0
+            # Dual averaging state (Hoffman & Gelman 2014)
+            eps = _find_reasonable_epsilon(q, logp, grad, inv_mass, rng, logp_grad)
+            mu_da = math.log(10.0 * eps)
+            log_eps_bar = 0.0
+            h_bar = 0.0
+            gamma = 0.05
+            t0 = 10.0
+            kappa = 0.75
+            da_m = 0
 
-        init_buf = min(75, max(10, int(0.15 * warmup)))
-        term_buf = min(50, max(10, int(0.10 * warmup)))
-        slow_end = warmup - term_buf
+            init_buf = min(75, max(10, int(0.15 * warmup)))
+            term_buf = min(50, max(10, int(0.10 * warmup)))
+            slow_end = warmup - term_buf
 
-        # Warmup phase
-        for it in range(1, warmup + 1):
-            if it % 25 == 0:
+            # Warmup phase
+            for it in range(1, warmup + 1):
                 jasp.check_cancelled()
-            q, logp, grad, acc_stat, _, _, _ = _nuts_step(
-                q, logp, grad, eps, inv_mass, max_treedepth, rng, logp_grad
-            )
-            da_m += 1
-            w = 1.0 / (da_m + t0)
-            h_bar = (1.0 - w) * h_bar + w * (adapt_delta - acc_stat)
-            log_eps = mu_da - (math.sqrt(da_m) / gamma) * h_bar
-            log_eps = min(max(log_eps, -12.0), 3.0)
-            eps = math.exp(log_eps)
-            m_k = da_m ** (-kappa)
-            log_eps_bar = m_k * log_eps + (1.0 - m_k) * log_eps_bar
+                q, logp, grad, acc_stat, _, _, _ = _nuts_step(
+                    q, logp, grad, eps, inv_mass, max_treedepth, rng, logp_grad
+                )
+                pbar.advance(1.0)
+                da_m += 1
+                w = 1.0 / (da_m + t0)
+                h_bar = (1.0 - w) * h_bar + w * (adapt_delta - acc_stat)
+                log_eps = mu_da - (math.sqrt(da_m) / gamma) * h_bar
+                log_eps = min(max(log_eps, -12.0), 3.0)
+                eps = math.exp(log_eps)
+                m_k = da_m ** (-kappa)
+                log_eps_bar = m_k * log_eps + (1.0 - m_k) * log_eps_bar
 
-            if init_buf < it <= slow_end:
-                welford.add(q)
-                if it in win_ends:
-                    inv_mass = welford.sample_variance()
-                    welford.reset()
-                    eps = _find_reasonable_epsilon(q, logp, grad, inv_mass, rng, logp_grad)
-                    mu_da = math.log(10.0 * eps)
-                    log_eps_bar = 0.0
-                    h_bar = 0.0
-                    da_m = 0
+                if init_buf < it <= slow_end:
+                    welford.add(q)
+                    if it in win_ends:
+                        inv_mass = welford.sample_variance()
+                        welford.reset()
+                        eps = _find_reasonable_epsilon(q, logp, grad, inv_mass, rng, logp_grad)
+                        mu_da = math.log(10.0 * eps)
+                        log_eps_bar = 0.0
+                        h_bar = 0.0
+                        da_m = 0
 
-        eps_final = math.exp(log_eps_bar) if warmup > 0 else eps
-        eps_final = float(min(max(eps_final, 1e-6), 2.0))
+            eps_final = math.exp(log_eps_bar) if warmup > 0 else eps
+            eps_final = float(min(max(eps_final, 1e-6), 2.0))
 
-        # Sampling phase
-        div_arr = np.empty(n_retained, dtype=np.float64)
-        td_arr = np.empty(n_retained, dtype=np.float64)
-        en_arr = np.empty(n_retained, dtype=np.float64)
-        acc_arr = np.empty(n_retained, dtype=np.float64)
+            # Sampling phase
+            div_arr = np.empty(n_retained, dtype=np.float64)
+            td_arr = np.empty(n_retained, dtype=np.float64)
+            en_arr = np.empty(n_retained, dtype=np.float64)
+            acc_arr = np.empty(n_retained, dtype=np.float64)
 
-        save_idx = 0
-        for it in range(samples):
-            if it % 25 == 0:
+            save_idx = 0
+            for it in range(samples):
                 jasp.check_cancelled()
-            q, logp, grad, acc_stat, td, div, energy = _nuts_step(
-                q, logp, grad, eps_final, inv_mass, max_treedepth, rng, logp_grad
+                q, logp, grad, acc_stat, td, div, energy = _nuts_step(
+                    q, logp, grad, eps_final, inv_mass, max_treedepth, rng, logp_grad
+                )
+                pbar.advance(1.0)
+                if it % thin != 0:
+                    continue
+
+                mu1_v = float(q[0])
+                sig_v = math.exp(float(q[1]))
+                z_v = q[2 : 2 + (T - 1)]
+                mu1_draws[save_idx, c_idx] = mu1_v
+                sigma_draws[save_idx, c_idx] = sig_v
+                if T > 1:
+                    z_raw_draws[save_idx, c_idx, :] = z_v
+                    eta_v, _, _ = normal_mixture_transport(z_v, sig_v)
+                    nu_v = np.empty(T, dtype=np.float64)
+                    nu_v[0] = mu1_v
+                    nu_v[1:] = mu1_v + np.cumsum(eta_v)
+                    broad_sd = math.hypot(sig_v, _JUMP_EXTRA_SD)
+                    l_broad = math.log(_JUMP_PROBABILITY) + stats.norm.logpdf(eta_v, 0.0, broad_sd)
+                    l_reg = math.log(1.0 - _JUMP_PROBABILITY) + stats.norm.logpdf(eta_v, 0.0, sig_v)
+                    mx = np.maximum(l_broad, l_reg)
+                    lse = mx + np.log1p(np.exp(np.minimum(l_broad, l_reg) - mx))
+                    jump_resp_draws[save_idx, c_idx, :] = np.exp(l_broad - lse)
+                else:
+                    nu_v = np.array([mu1_v], dtype=np.float64)
+
+                if K > 0 and X_arr is not None:
+                    b_v = q[2 + (T - 1) :]
+                    beta_draws[save_idx, c_idx, :] = b_v
+                    mu_v = nu_v + (X_arr @ b_v)
+                else:
+                    mu_v = nu_v
+
+                th_v = special.expit(mu_v)
+                theta_draws[save_idx, c_idx, :] = th_v
+                if rem_last == 0:
+                    y_pred_draws[save_idx, c_idx] = y_last
+                else:
+                    p_last = float(min(max(th_v[-1], 0.0), 1.0))
+                    y_pred_draws[save_idx, c_idx] = y_last + int(rng.binomial(rem_last, p_last))
+
+                div_arr[save_idx] = 1.0 if div else 0.0
+                td_arr[save_idx] = float(td)
+                en_arr[save_idx] = float(energy)
+                acc_arr[save_idx] = float(acc_stat)
+                save_idx += 1
+
+            sampler_params.append(
+                {
+                    "divergent__": div_arr,
+                    "treedepth__": td_arr,
+                    "energy__": en_arr,
+                    "accept_stat__": acc_arr,
+                }
             )
-            if it % thin != 0:
-                continue
-
-            mu1_v = float(q[0])
-            sig_v = math.exp(float(q[1]))
-            z_v = q[2 : 2 + (T - 1)]
-            mu1_draws[save_idx, c_idx] = mu1_v
-            sigma_draws[save_idx, c_idx] = sig_v
-            if T > 1:
-                z_raw_draws[save_idx, c_idx, :] = z_v
-                eta_v, _, _ = normal_mixture_transport(z_v, sig_v)
-                nu_v = np.empty(T, dtype=np.float64)
-                nu_v[0] = mu1_v
-                nu_v[1:] = mu1_v + np.cumsum(eta_v)
-                broad_sd = math.hypot(sig_v, _JUMP_EXTRA_SD)
-                l_broad = math.log(_JUMP_PROBABILITY) + stats.norm.logpdf(eta_v, 0.0, broad_sd)
-                l_reg = math.log(1.0 - _JUMP_PROBABILITY) + stats.norm.logpdf(eta_v, 0.0, sig_v)
-                mx = np.maximum(l_broad, l_reg)
-                lse = mx + np.log1p(np.exp(np.minimum(l_broad, l_reg) - mx))
-                jump_resp_draws[save_idx, c_idx, :] = np.exp(l_broad - lse)
-            else:
-                nu_v = np.array([mu1_v], dtype=np.float64)
-
-            if K > 0 and X_arr is not None:
-                b_v = q[2 + (T - 1) :]
-                beta_draws[save_idx, c_idx, :] = b_v
-                mu_v = nu_v + (X_arr @ b_v)
-            else:
-                mu_v = nu_v
-
-            th_v = special.expit(mu_v)
-            theta_draws[save_idx, c_idx, :] = th_v
-            if rem_last == 0:
-                y_pred_draws[save_idx, c_idx] = y_last
-            else:
-                p_last = float(min(max(th_v[-1], 0.0), 1.0))
-                y_pred_draws[save_idx, c_idx] = y_last + int(rng.binomial(rem_last, p_last))
-
-            div_arr[save_idx] = 1.0 if div else 0.0
-            td_arr[save_idx] = float(td)
-            en_arr[save_idx] = float(energy)
-            acc_arr[save_idx] = float(acc_stat)
-            save_idx += 1
-
-        sampler_params.append(
-            {
-                "divergent__": div_arr,
-                "treedepth__": td_arr,
-                "energy__": en_arr,
-                "accept_stat__": acc_arr,
-            }
-        )
 
     # Assemble parameter draws dict keyed by Stan name (shape: n_retained x chains)
     sampled_params: dict[str, np.ndarray] = {
