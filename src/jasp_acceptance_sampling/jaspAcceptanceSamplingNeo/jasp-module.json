@@ -1,0 +1,24 @@
+{
+  "manifest_version": 1,
+  "name": "jaspAcceptanceSamplingNeo",
+  "title": "Acceptance Sampling (NEO)",
+  "version": "0.1.0",
+  "runtime": "python",
+  "package": "jasp_acceptance_sampling",
+  "protocol_version": 1,
+  "ui_api": 1,
+  "author": "JASP Team",
+  "maintainer": "JASP Team <info@jasp-stats.org>",
+  "website": "jasp-stats.org",
+  "license": "GPL (>= 2)",
+  "description": "Attribute, Variable, Bayesian, and Bayesian State-Space Acceptance Sampling powered by NEO Python SDK and jasp-graphs.",
+  "analyses": [
+    "CreateAttributePlan",
+    "AnalyzeAttributePlan",
+    "CreateVariablePlan",
+    "AnalyzeVariablePlan",
+    "DecideVariableLots",
+    "BayesianSampling",
+    "BayesianSSMforAS"
+  ]
+}
