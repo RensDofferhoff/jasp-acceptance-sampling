@@ -1051,7 +1051,7 @@ def test_layer3_d11_encoded_columns_and_qml_wire_envelopes(tmp_path: Path) -> No
     # 1. DecideVariableLots with D11-encoded Unicode column + QML {value, types} envelope
     col_meas = "Tensile Strength (N/mm\u00b2 \u2014 \uad6d\uc5b4)"
     df_meas = pl.DataFrame({col_meas: [10.2, 10.5, 9.9, 10.3, 10.1, 10.4, 10.0, 10.2]})
-    ds_meas, d2t_meas = make_encoded_dataset(df_meas, tmp_path / "meas_av2", dataset_id="meas")
+    ds_meas, d2t_meas = make_encoded_dataset(df_meas, tmp_path / "meas_v3", dataset_id="meas")
     tok_meas = d2t_meas[col_meas]
     assert tok_meas.startswith("jasp_enc_hex_") and tok_meas.endswith("_end")
 
@@ -1087,7 +1087,7 @@ def test_layer3_d11_encoded_columns_and_qml_wire_envelopes(tmp_path: Path) -> No
             c_x2: [4.2, 4.5, 4.1, 4.8, 4.4],
         }
     )
-    ds_ssm, d2t_ssm = make_encoded_dataset(df_ssm, tmp_path / "ssm_av2", dataset_id="ssm_enc")
+    ds_ssm, d2t_ssm = make_encoded_dataset(df_ssm, tmp_path / "ssm_v3", dataset_id="ssm_enc")
     out_ssm = jasp.run_analysis(
         run_bayesian_ssm,
         ds_ssm,
